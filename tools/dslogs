@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# 日志过滤器包装：把 java 的 classpath 固定到 out/lab。
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CP="$ROOT/out/lab"
+if [ ! -d "$CP" ]; then
+  echo "还没有编译，先跑: ./build.sh lab" >&2
+  exit 2
+fi
+exec java -cp "$CP" course.tools.Dslogs "$@"
