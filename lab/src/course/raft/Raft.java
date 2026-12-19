@@ -2,6 +2,7 @@ package course.raft;
 
 import course.labrpc.ClientEnd;
 import course.labstore.Persister;
+import course.util.Tasks;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -9,10 +10,12 @@ import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** Raft S1 (C03): role state machine, election timer, and RequestVote handler. */
+/** Raft S1 (C04): concurrent RequestVote RPCs, electionTicker, and heartbeat loop. */
 public class Raft {
 
     static final long ELECTION_TIMEOUT_MIN_MS = 250;
@@ -59,6 +62,7 @@ public class Raft {
             return th;
         });
         resetElectionTimerLocked();
+        startTicker("raft-" + me + "-election", this::electionTicker);
     }
 
     private void becomeFollowerLocked(int term) {
@@ -107,6 +111,33 @@ public class Raft {
     public StartResult start(Object command) { return StartResult.NOT_LEADER; }
     public void snapshot(int index, byte[] snapshot) {}
 
+    private void startTicker(String name, Runnable body) {
+        Thread th = Tasks.spawnLoop(name, () -> {
+            try {
+                body.run();
+            } finally {
+                synchronized (this) {
+                    tickers.remove(Thread.currentThread());
+                }
+            }
+        });
+        synchronized (this) {
+            if (dead) {
+                th.interrupt();
+                return;
+            }
+            tickers.add(th);
+        }
+    }
+
+    private Future<?> runRpc(Runnable task) {
+        try {
+            return rpcPool.submit(task);
+        } catch (RejectedExecutionException ignored) {
+            return null;
+        }
+    }
+
     final void resetElectionTimerLocked() {
         electionStartNanos = System.nanoTime();
         electionTimeoutMs = ELECTION_TIMEOUT_MIN_MS
@@ -148,7 +179,116 @@ public class Raft {
         }
     }
 
-    public void AppendEntries(AppendEntriesArgs args, AppendEntriesReply reply) {}
+    void startElection(int term) {
+        RequestVoteArgs args = new RequestVoteArgs();
+        AtomicInteger votes = new AtomicInteger(1);
+        int majority = peers.length / 2 + 1;
+        boolean wonNow = false;
+        synchronized (this) {
+            if (dead || contextLostLocked(Role.CANDIDATE, term)) return;
+            args.term = term;
+            args.candidateId = me;
+            int[] last = log.last();
+            args.lastLogIndex = last[0];
+            args.lastLogTerm = last[1];
+            if (votes.get() >= majority) {
+                becomeLeaderLocked();
+                wonNow = true;
+            }
+        }
+        if (wonNow) {
+            startTicker("raft-" + me + "-hb-T" + term, () -> heartbeatTicker(term));
+            return;
+        }
+        for (int p = 0; p < peers.length; p++) {
+            if (p == me) continue;
+            final int peer = p;
+            runRpc(() -> {
+                RequestVoteReply reply = new RequestVoteReply();
+                if (!peers[peer].call("Raft.RequestVote", args, reply)) return;
+                boolean won = false;
+                synchronized (this) {
+                    if (dead) return;
+                    if (reply.term > currentTerm) { becomeFollowerLocked(reply.term); return; }
+                    if (contextLostLocked(Role.CANDIDATE, term)) return;
+                    if (reply.term != currentTerm || !reply.voteGranted) return;
+                    if (votes.incrementAndGet() >= majority) {
+                        becomeLeaderLocked();
+                        won = true;
+                    }
+                }
+                if (won) {
+                    startTicker("raft-" + me + "-hb-T" + term, () -> heartbeatTicker(term));
+                }
+            });
+        }
+    }
+
+    private void electionTicker() {
+        while (!killed()) {
+            int electionTerm = -1;
+            synchronized (this) {
+                if (!killed() && role != Role.LEADER && isElectionTimeoutLocked()) {
+                    becomeCandidateLocked();
+                    electionTerm = currentTerm;
+                }
+            }
+            if (electionTerm != -1) startElection(electionTerm);
+            try {
+                Thread.sleep(50 + ThreadLocalRandom.current().nextInt(200));
+            } catch (InterruptedException e) {
+                return;
+            }
+        }
+    }
+
+    public void AppendEntries(AppendEntriesArgs args, AppendEntriesReply reply) {
+        synchronized (this) {
+            reply.success = false;
+            if (dead || args.term < currentTerm) {
+                reply.term = currentTerm;
+                return;
+            }
+            becomeFollowerLocked(args.term);
+            reply.term = currentTerm;
+            resetElectionTimerLocked();
+            reply.success = true;
+        }
+    }
+
+    private void heartbeatTicker(int term) {
+        while (!killed()) {
+            synchronized (this) {
+                if (dead || contextLostLocked(Role.LEADER, term)) return;
+                for (int p = 0; p < peers.length; p++) {
+                    if (p == me) continue;
+                    final int peer = p;
+                    AppendEntriesArgs args = new AppendEntriesArgs();
+                    args.term = term;
+                    args.leaderId = me;
+                    args.prevLogIndex = 0;
+                    args.prevLogTerm = 0;
+                    args.entries = new ArrayList<>();
+                    args.leaderCommit = commitIndex;
+                    runRpc(() -> {
+                        AppendEntriesReply reply = new AppendEntriesReply();
+                        if (!peers[peer].call("Raft.AppendEntries", args, reply)) return;
+                        synchronized (this) {
+                            if (!dead && reply.term > currentTerm) {
+                                becomeFollowerLocked(reply.term);
+                            }
+                        }
+                    });
+                }
+            }
+            try {
+                Thread.sleep(REPLICATE_INTERVAL_MS);
+            } catch (InterruptedException e) {
+                return;
+            }
+        }
+    }
+
     public void InstallSnapshot(InstallSnapshotArgs args, InstallSnapshotReply reply) {}
 
     public void kill() {
