@@ -36,10 +36,10 @@ public class RaftLog implements Serializable {
 
     public void dumpTo(PersistState st) { throw new UnsupportedOperationException("TODO(S3)"); }
     public void loadFrom(PersistState st) { throw new UnsupportedOperationException("TODO(S3)"); }
-    public int size() { throw new UnsupportedOperationException("TODO(S2)"); }
+    public int size() { return snapLastIdx + tailLog.size(); }
     public int idx(int logicIdx) { throw new UnsupportedOperationException("TODO(S2)"); }
     public LogEntry at(int logicIdx) { throw new UnsupportedOperationException("TODO(S2)"); }
-    public int[] last() { throw new UnsupportedOperationException("TODO(S2)"); }
+    public int[] last() { int i = tailLog.size() - 1; return new int[]{snapLastIdx + i, tailLog.get(i).term}; }
     public int firstFor(int term) { throw new UnsupportedOperationException("TODO(S2)"); }
     public List<LogEntry> tail(int startIdx) { throw new UnsupportedOperationException("TODO(S2)"); }
     public void append(LogEntry e) { throw new UnsupportedOperationException("TODO(S2)"); }
