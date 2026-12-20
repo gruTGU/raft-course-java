@@ -818,9 +818,31 @@ public class Raft {
     // §5 持久化
     // ==================================================================
 
-    void persistLocked() {}
+    void persistLocked() {
+        RaftLog.PersistState st = new RaftLog.PersistState();
+        st.currentTerm = currentTerm;
+        st.votedFor = votedFor;
+        log.dumpTo(st);
+        // raftstate 与 snapshot 必须一起原子保存（Persister.save 在同一把锁里克隆）。
+        persister.save(LabGob.encode(st), log.snapshot);
+    }
 
-    final void readPersist(byte[] data) {}
+    final void readPersist(byte[] data) {
+        if (data == null || data.length == 0) {
+            return;
+        }
+        RaftLog.PersistState st = LabGob.decode(data);
+        if (st == null) {
+            return;
+        }
+        currentTerm = st.currentTerm;
+        votedFor = st.votedFor;
+        log.loadFrom(st);
+        log.snapshot = persister.readSnapshot();
+        // 快照里的内容一定已经提交；重启后从快照之后继续应用，避免重复投递旧条目。
+        commitIndex = Math.max(commitIndex, log.snapLastIdx);
+        lastApplied = Math.max(lastApplied, log.snapLastIdx);
+    }
 
     // ==================================================================
     // §6 日志压缩 / 快照

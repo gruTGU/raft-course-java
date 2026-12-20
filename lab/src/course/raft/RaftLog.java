@@ -53,8 +53,24 @@ public class RaftLog implements Serializable {
         public ArrayList<LogEntry> tailLog;
     }
 
-    public void dumpTo(PersistState st) { throw new UnsupportedOperationException("TODO(S3)"); }
-    public void loadFrom(PersistState st) { throw new UnsupportedOperationException("TODO(S3)"); }
+    public void dumpTo(PersistState st) {
+        st.snapLastIdx = snapLastIdx;
+        st.snapLastTerm = snapLastTerm;
+        st.tailLog = new ArrayList<>(tailLog);
+    }
+
+    public void loadFrom(PersistState st) {
+        if (st == null) {
+            return;
+        }
+        snapLastIdx = st.snapLastIdx;
+        snapLastTerm = st.snapLastTerm;
+        tailLog = st.tailLog == null ? new ArrayList<>() : new ArrayList<>(st.tailLog);
+        // 兼容/防御：持久化状态里一定带着哨兵，但不要让损坏的状态导致后续 NPE。
+        if (tailLog.isEmpty()) {
+            tailLog.add(new LogEntry(snapLastTerm, false, null));
+        }
+    }
 
     // ------------------------------------------------------------------
     // 只读
