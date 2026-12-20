@@ -565,8 +565,10 @@ public class Raft {
             // 不能无条件 appendFrom：网络乱序时，同 term 的旧 AE（较短的 entries）可能晚到，
             // 若它携带的条目都与本地一致，就不该删掉其后的已提交尾部。
             // （appendFrom 仍保留"强制截断并追加"的原始语义，供需要显式覆盖时使用。）
-            log.appendFrom(mergePrevIdx, mergeEntries);
-            persistLocked();
+            boolean changed = log.mergeFrom(mergePrevIdx, mergeEntries);
+            if (changed) {
+                persistLocked();
+            }
             reply.success = true;
 
             int lastNew = args.prevLogIndex + entries.size();

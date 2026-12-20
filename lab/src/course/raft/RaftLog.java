@@ -120,6 +120,40 @@ public class RaftLog implements Serializable {
         tailLog = next;
     }
 
+    /**
+     * AppendEntries 的接收端合并规则（论文 Figure 2 / §5.3）：
+     * 只从第一个"同 index 不同 term"的冲突点截断并追加；如果 incoming 全部已在本地且
+     * term 一致，则保留本地更长的尾部（不能因为旧 AE 晚到就删已提交的后缀）。
+     *
+     * <p>注意：这不改变下面的 {@link #appendFrom}（它保留"无条件截到 prev 再追加"的原始语义）。
+     *
+     * @return 是否真的改变了本地日志（调用方据此决定 persist）
+     */
+    public boolean mergeFrom(int logicPrevIndex, List<LogEntry> entries) {
+        int prevPos = idx(logicPrevIndex);
+        if (entries == null || entries.isEmpty()) {
+            return false;
+        }
+        int incomingPos = 0;
+        int localPos = prevPos + 1;
+        // 逐条比对：term 相同即视为同一日志条目（Raft log matching property）。
+        while (incomingPos < entries.size() && localPos < tailLog.size()) {
+            if (tailLog.get(localPos).term != entries.get(incomingPos).term) {
+                break;
+            }
+            incomingPos++;
+            localPos++;
+        }
+        if (incomingPos == entries.size()) {
+            // incoming 全是本地已有条目的前缀：不改日志，尤其不能截掉更长的本地尾部。
+            return false;
+        }
+        // 要么在 localPos 处 term 冲突（截断冲突点及之后），要么本地太短（localPos == size）。
+        List<LogEntry> next = new ArrayList<>(tailLog.subList(0, localPos));
+        next.addAll(entries.subList(incomingPos, entries.size()));
+        tailLog = next;
+        return true;
+    }
 
     public void doSnapshot(int index, byte[] snap) { throw new UnsupportedOperationException("TODO(S4)"); }
     public void installSnapshot(int index, int term, byte[] snap) { throw new UnsupportedOperationException("TODO(S4)"); }
