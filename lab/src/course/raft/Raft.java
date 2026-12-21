@@ -547,9 +547,20 @@ public class Raft {
             //    校验 snapLastIdx 处 term 与快照哨兵一致后直接切片合并尾部（无需扩展协议字段）；
             //    否则（迟到的短 AE 或不匹配）按快照边界拒绝。
             if (args.prevLogIndex < log.snapLastIdx) {
-                reply.conflictTerm = log.snapLastTerm;
-                reply.conflictIndex = log.snapLastIdx;
-                return;
+                int lastNew = args.prevLogIndex + entries.size();
+                if (lastNew < log.snapLastIdx) {
+                    reply.conflictTerm = log.snapLastTerm;
+                    reply.conflictIndex = log.snapLastIdx;
+                    return;
+                }
+                int overlap = log.snapLastIdx - args.prevLogIndex;
+                if (entries.get(overlap - 1).term != log.snapLastTerm) {
+                    reply.conflictTerm = log.snapLastTerm;
+                    reply.conflictIndex = log.snapLastIdx;
+                    return;
+                }
+                mergePrevIdx = log.snapLastIdx;
+                mergeEntries = entries.subList(overlap, entries.size());
             } else {
                 // ③ prevLogIndex 处 term 不一致：返回冲突 term 及它的起点，便于加速回退。
                 int localPrevTerm = log.at(args.prevLogIndex).term;

@@ -200,6 +200,10 @@ public class RaftLog implements Serializable {
         }
         List<LogEntry> next = new ArrayList<>();
         next.add(new LogEntry(term, false, null));
+        int i = index - snapLastIdx;
+        if (i >= 1 && i < tailLog.size() && tailLog.get(i).term == term) {
+            next.addAll(tailLog.subList(i + 1, tailLog.size()));
+        }
         snapLastIdx = index;
         snapLastTerm = term;
         snapshot = snap == null ? null : snap.clone();
