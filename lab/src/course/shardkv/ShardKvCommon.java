@@ -22,6 +22,42 @@ public final class ShardKvCommon {
     public static final long SHARD_MIGRATION_INTERVAL_MS = 50;
     public static final long SHARD_GC_INTERVAL_MS = 50;
 
+    static {
+        // 让 LabGob 知道所有会过网线 / 进快照的具体类型（只影响告警，不影响正确性）。
+        course.labgob.LabGob.register(Op.class);
+        course.labgob.LabGob.register(OpReply.class);
+        course.labgob.LabGob.register(PutAppendArgs.class);
+        course.labgob.LabGob.register(PutAppendReply.class);
+        course.labgob.LabGob.register(GetArgs.class);
+        course.labgob.LabGob.register(GetReply.class);
+        course.labgob.LabGob.register(RaftCommand.class);
+        course.labgob.LabGob.register(ShardOperationArgs.class);
+        course.labgob.LabGob.register(ShardOperationReply.class);
+        course.labgob.LabGob.register(LastOperationInfo.class);
+        course.labgob.LabGob.register(OpType.class);
+        course.labgob.LabGob.register(RaftCommandType.class);
+        course.labgob.LabGob.register(ShardStatus.class);
+        course.labgob.LabGob.register(course.shardctrler.Config.class);
+        // ctrler 的类型我们也在客户端/配置拉取里经手，一并登记以免刷告警。
+        course.labgob.LabGob.register(course.shardctrler.CtrlerCommon.JoinArgs.class);
+        course.labgob.LabGob.register(course.shardctrler.CtrlerCommon.JoinReply.class);
+        course.labgob.LabGob.register(course.shardctrler.CtrlerCommon.LeaveArgs.class);
+        course.labgob.LabGob.register(course.shardctrler.CtrlerCommon.LeaveReply.class);
+        course.labgob.LabGob.register(course.shardctrler.CtrlerCommon.MoveArgs.class);
+        course.labgob.LabGob.register(course.shardctrler.CtrlerCommon.MoveReply.class);
+        course.labgob.LabGob.register(course.shardctrler.CtrlerCommon.QueryArgs.class);
+        course.labgob.LabGob.register(course.shardctrler.CtrlerCommon.QueryReply.class);
+        course.labgob.LabGob.register(course.shardctrler.CtrlerCommon.Op.class);
+        course.labgob.LabGob.register(course.shardctrler.CtrlerCommon.OpReply.class);
+        course.labgob.LabGob.register(course.shardctrler.CtrlerCommon.LastOperationInfo.class);
+        course.labgob.LabGob.register(course.shardctrler.CtrlerCommon.OpType.class);
+        course.labgob.LabGob.register(java.util.HashMap.class);
+        course.labgob.LabGob.register(java.util.ArrayList.class);
+    }
+
+    /** 只是让外部（ShardKV 的静态初始化）触发本类初始化，从而完成上面的类型登记。 */
+    static void registerAll() {
+    }
 
     private ShardKvCommon() {
     }
@@ -101,6 +137,17 @@ public final class ShardKvCommon {
         private static final long serialVersionUID = 1L;
         public long seqId;
         public OpReply reply;
+
+        public LastOperationInfo copy() {
+            LastOperationInfo c = new LastOperationInfo();
+            c.seqId = seqId;
+            c.reply = new OpReply();
+            if (reply != null) {
+                c.reply.err = reply.err;
+                c.reply.value = reply.value == null ? "" : reply.value;
+            }
+            return c;
+        }
     }
 
     /** 4 种命令复用同一条 Raft 日志（本 Lab 的核心设计）。 */
@@ -112,6 +159,12 @@ public final class ShardKvCommon {
         private static final long serialVersionUID = 1L;
         public RaftCommandType type;
         public Object data;
+        /**
+         * 本次 RPC 提交专属的等待者标识（同一台服务器内单调递增）。
+         * 换主后同一个日志下标可能变成另一条命令，apply 回包只投递给 requestId 匹配的
+         * 等待者，避免旧 waiter 拿到新命令的 OK / GET 值（串号）。
+         */
+        public long requestId;
 
         public RaftCommand() {
         }
