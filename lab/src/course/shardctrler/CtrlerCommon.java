@@ -79,6 +79,12 @@ public final class CtrlerCommon {
         public int num;                              // QUERY
         public long clientId;
         public long seqId;
+        /**
+         * 一次 RPC 调用的唯一标识：只用来把 apply 的结果交还给本次等待者。
+         * 不参与状态机、不参与去重（去重仍看 clientId+seqId）；乱序/换主后
+         * 同一日志下标可能对应另一条命令，靠它避免把别人的结果回给旧等待者。
+         */
+        public long requestId;
     }
 
     public static class OpReply implements Serializable {
