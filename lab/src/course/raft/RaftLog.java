@@ -171,8 +171,44 @@ public class RaftLog implements Serializable {
         return true;
     }
 
-    public void doSnapshot(int index, byte[] snap) { throw new UnsupportedOperationException("TODO(S4)"); }
-    public void installSnapshot(int index, int term, byte[] snap) { throw new UnsupportedOperationException("TODO(S4)"); }
+    /** 应用层检查点：把 index 变成新哨兵，保留其后的尾巴。 */
+    public void doSnapshot(int index, byte[] snap) {
+        if (index <= snapLastIdx) {
+            return;
+        }
+        int i = idx(index);
+        int newTerm = tailLog.get(i).term;
+        List<LogEntry> next = new ArrayList<>(tailLog.size() - i);
+        next.add(new LogEntry(newTerm, false, null));
+        next.addAll(tailLog.subList(i + 1, tailLog.size()));
+        snapLastIdx = index;
+        snapLastTerm = newTerm;
+        snapshot = snap == null ? null : snap.clone();
+        tailLog = next;
+    }
+
+    /**
+     * 安装 leader 的快照。
+     *
+     * <p>按 Raft 论文 §7：若本地日志里已有 {@code index} 且 term 与 leader 快照一致，
+     * 则保留其后的尾部日志（它们与快照一致，可能包含尚未重新收到的心跳/已提交条目）；
+     * 否则丢弃整个本地日志。无条件清空会在不可靠网络 + 快照安装时丢掉已经提交的尾部。
+     */
+    public void installSnapshot(int index, int term, byte[] snap) {
+        if (index <= snapLastIdx) {
+            return;
+        }
+        List<LogEntry> next = new ArrayList<>();
+        next.add(new LogEntry(term, false, null));
+        int i = index - snapLastIdx;
+        if (i >= 1 && i < tailLog.size() && tailLog.get(i).term == term) {
+            next.addAll(tailLog.subList(i + 1, tailLog.size()));
+        }
+        snapLastIdx = index;
+        snapLastTerm = term;
+        snapshot = snap == null ? null : snap.clone();
+        tailLog = next;
+    }
 
     @Override
     public String toString() {
