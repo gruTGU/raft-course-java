@@ -848,9 +848,84 @@ public class Raft {
     // §6 日志压缩 / 快照
     // ==================================================================
 
-    public void snapshot(int index, byte[] snapshot) {}
+    public void snapshot(int index, byte[] snapshot) {
+        synchronized (this) {
+            if (dead || index <= log.snapLastIdx || index > commitIndex) {
+                return;
+            }
+            // 防御：只允许对本节点日志里存在的 index 做快照。
+            if (index >= log.size()) {
+                return;
+            }
+            log.doSnapshot(index, snapshot);
+            if (lastApplied < index) {
+                // 应用层只能在已经应用到 index 之后才会调用 snapshot；这里把 Raft 的游标对齐，
+                // 防止应用层回调比 apply 线程更新 lastApplied 更早时产生不一致。
+                lastApplied = index;
+            }
+            persistLocked();
+            notifyAll();
+        }
+    }
 
-    public void InstallSnapshot(InstallSnapshotArgs args, InstallSnapshotReply reply) {}
+    /** RPC handler：Raft.InstallSnapshot */
+    public void InstallSnapshot(InstallSnapshotArgs args, InstallSnapshotReply reply) {
+        synchronized (this) {
+            reply.term = currentTerm;
+            if (dead) {
+                return;
+            }
+            if (args.term < currentTerm) {
+                return;
+            }
+            if (args.term >= currentTerm) {
+                becomeFollowerLocked(args.term);
+            }
+            reply.term = currentTerm;
+            resetElectionTimerLocked();
+            // 幂等前置检查：避免在过期/重复快照上无谓等待 applyInProgress。
+            if (log.snapLastIdx >= args.lastIncludedIndex) {
+                return;
+            }
+
+            // 如果 apply 线程正把旧日志/旧快照投递给应用层，等它完成再替换日志，
+            // 否则可能先投递旧命令、后投递更老的快照，破坏 applyCh 中的顺序。
+            while (applyInProgress && !dead) {
+                try {
+                    wait(10);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                reply.term = currentTerm;
+                if (args.term < currentTerm) {
+                    return;
+                }
+            }
+            if (dead) {
+                return;
+            }
+            reply.term = currentTerm;
+            if (args.term < currentTerm) {
+                return;
+            }
+            // 幂等：等待期间可能已有更新快照安装，再次校验。
+            if (log.snapLastIdx >= args.lastIncludedIndex) {
+                return;
+            }
+            resetElectionTimerLocked();
+            log.installSnapshot(args.lastIncludedIndex, args.lastIncludedTerm, args.snapshot);
+            persistLocked();
+
+            if (args.lastIncludedIndex > lastApplied) {
+                snapPending = true;
+                notifyAll();
+            } else {
+                // 应用层已经应用过更新的状态，不再回退/重放旧快照。
+                commitIndex = Math.max(commitIndex, lastApplied);
+            }
+        }
+    }
 
     // ==================================================================
     // §7 应用循环
