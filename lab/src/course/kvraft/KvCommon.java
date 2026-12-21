@@ -46,6 +46,9 @@ public final class KvCommon {
     public static class GetArgs implements Serializable {
         private static final long serialVersionUID = 1L;
         public String key;
+        // Get 不做去重，但带上 clientId/seqId 便于服务端等待者做 Op 内容比对（防同 index 串号）。
+        public long clientId;
+        public long seqId;
     }
 
     public static class GetReply implements Serializable {
