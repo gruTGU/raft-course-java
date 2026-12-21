@@ -145,7 +145,8 @@ public class ShardKV {
 
         applyThread = Tasks.spawnLoop("shardkv-" + gid + "-" + me + "-apply", this::applyTask);
         fetchConfigThread = Tasks.spawnLoop("shardkv-" + gid + "-" + me + "-config", this::fetchConfigTask);
-        // TODO(S7-part2): start shardMigrationTask and shardGCTask
+        migrationThread = Tasks.spawnLoop("shardkv-" + gid + "-" + me + "-migrate", this::shardMigrationTask);
+        gcThread = Tasks.spawnLoop("shardkv-" + gid + "-" + me + "-gc", this::shardGCTask);
     }
 
     public Raft getRaft() {
