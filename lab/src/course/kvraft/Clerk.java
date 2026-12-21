@@ -55,7 +55,9 @@ public class Clerk {
             }
             // !ok / ErrWrongLeader / ErrTimeout：换下一个节点重试（seqId 不变）。
             leaderId = (leaderId + 1) % servers.length;
-            attempts++;
+            if (++attempts % servers.length == 0) {
+                pauseRound();
+            }
         }
     }
 
@@ -85,7 +87,9 @@ public class Clerk {
             }
             // !ok / ErrWrongLeader / ErrTimeout：换下一个节点重试（seqId 不变）。
             leaderId = (leaderId + 1) % servers.length;
-            attempts++;
+            if (++attempts % servers.length == 0) {
+                pauseRound();
+            }
         }
     }
 

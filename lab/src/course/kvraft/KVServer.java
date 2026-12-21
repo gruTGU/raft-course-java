@@ -337,7 +337,10 @@ public class KVServer {
                 }
             }
 
-            // TODO(3B): snapshot compaction
+            // 超限就做快照：kv + duplicateTable（去重表必须一起进快照！）。
+            if (maxraftstate != -1 && rf.getRaftStateSize() >= maxraftstate) {
+                makeSnapshot(index);
+            }
         }
     }
 
