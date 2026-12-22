@@ -36,8 +36,8 @@ public class Raft {
     static final long REPLICATE_INTERVAL_MS = 40;
     private static final long REPLICATE_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(REPLICATE_INTERVAL_MS);
     // 重发间隔要短于选举超时，等待确认则要覆盖模拟网络最长约 2.2 秒的回包延迟。
-    private static final long RETRY_NANOS = TimeUnit.MILLISECONDS.toNanos(150);
-    private static final long REPLY_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(150);
+    private static final long RETRY_NANOS = TimeUnit.MILLISECONDS.toNanos(3 * REPLICATE_INTERVAL_MS);
+    private static final long REPLY_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(2500);
 
     static final int INVALID_TERM = 0;
     static final int INVALID_INDEX = 0;

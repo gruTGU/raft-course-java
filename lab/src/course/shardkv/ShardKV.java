@@ -636,7 +636,7 @@ public class ShardKV {
 
             Config next;
             try {
-                next = mck.query(nextNum);
+                next = mck.query(nextNum, () -> dead || rf.killed() || Thread.currentThread().isInterrupted());
             } catch (RuntimeException e) {
                 continue;
             }

@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 import static course.shardctrler.CtrlerCommon.*;
 
@@ -46,17 +47,26 @@ public class Clerk {
     }
 
     public Config query(int num) {
+        return query(num, () -> false);
+    }
+
+    /** 后台任务可在重试之间取消查询。取消时返回 null。 */
+    public Config query(int num, BooleanSupplier cancelled) {
         QueryArgs args = new QueryArgs();
         args.num = num;
-        while (true) {
+        while (!cancelled.getAsBoolean()) {
             int id = leaderId;
             QueryReply reply = new QueryReply();
             boolean ok = servers[id].call("ShardCtrler.Query", args, reply);
             if (ok && OK.equals(reply.err) && reply.config != null) {
                 return reply.config;
             }
+            if (cancelled.getAsBoolean()) {
+                return null;
+            }
             rotateLeader(id);
         }
+        return null;
     }
 
     public void join(Map<Integer, List<String>> groups) {

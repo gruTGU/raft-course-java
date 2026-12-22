@@ -75,6 +75,8 @@ public class Clerk {
                     return reply.value == null ? "" : reply.value;
                 }
                 if (ERR_WRONG_GROUP.equals(reply.err)) {
+                    // 落后副本也会报错组，刷新后不能总从它开始。
+                    leaderIds.put(gid, (idx + 1) % servers.size());
                     break;
                 }
                 // ErrWrongLeader / ErrTimeout / ErrNotReady ...：组内换下一个节点。
@@ -136,6 +138,7 @@ public class Clerk {
                     return;
                 }
                 if (ERR_WRONG_GROUP.equals(reply.err)) {
+                    leaderIds.put(gid, (idx + 1) % servers.size());
                     break;
                 }
                 // ErrWrongLeader / ErrTimeout / 其他：组内换下一个节点。
