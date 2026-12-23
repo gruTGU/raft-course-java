@@ -505,7 +505,11 @@ public class ShardKV {
             } else if (oldOwner == gid && newOwner != gid) {
                 // 本组失去这个 shard：新 owner 非 0 要等它来拉；新 owner 为 0（全部组退出）时
                 // 没人会来拉取，直接重置为空的 NORMAL 状态机，避免后续重新 join 时旧数据复活。
-                sm.status = newOwner != 0 ? ShardStatus.MOVE_OUT : ShardStatus.NORMAL;
+                if (newOwner != 0) {
+                    sm.status = ShardStatus.MOVE_OUT;
+                } else {
+                    shards.put(i, new MemoryKVStateMachine());
+                }
             }
         }
         prevConfig = old;
@@ -682,8 +686,22 @@ public class ShardKV {
                 continue;
             }
 
-            for (Map.Entry<Integer, List<Integer>> e : todo.entrySet()) {
+            if (todo.size() == 1) {
+                Map.Entry<Integer, List<Integer>> e = todo.entrySet().iterator().next();
                 migrateOneGroup(e.getKey(), configNum, e.getValue());
+                continue;
+            }
+            // 多源组并行拉取（有界 join），避免单个宕机/分区源组的长超时阻塞其他健康源组。
+            List<Thread> workers = new ArrayList<>(todo.size());
+            for (Map.Entry<Integer, List<Integer>> e : todo.entrySet()) {
+                final int srcGid = e.getKey();
+                final List<Integer> shardIds = e.getValue();
+                Thread w = Tasks.spawnLoop("shardkv-" + gid + "-" + me + "-migrate-" + srcGid,
+                        () -> migrateOneGroup(srcGid, configNum, shardIds));
+                workers.add(w);
+            }
+            if (!joinWorkers(workers)) {
+                return;
             }
         }
     }
@@ -757,8 +775,22 @@ public class ShardKV {
                 continue;
             }
 
-            for (Map.Entry<Integer, List<Integer>> e : todo.entrySet()) {
+            if (todo.size() == 1) {
+                Map.Entry<Integer, List<Integer>> e = todo.entrySet().iterator().next();
                 gcOneGroup(e.getKey(), configNum, e.getValue());
+                continue;
+            }
+            // 多源组并行清理（有界 join），避免单个慢源组阻塞其他源组的 GC 推进。
+            List<Thread> workers = new ArrayList<>(todo.size());
+            for (Map.Entry<Integer, List<Integer>> e : todo.entrySet()) {
+                final int oldGid = e.getKey();
+                final List<Integer> shardIds = e.getValue();
+                Thread w = Tasks.spawnLoop("shardkv-" + gid + "-" + me + "-gc-" + oldGid,
+                        () -> gcOneGroup(oldGid, configNum, shardIds));
+                workers.add(w);
+            }
+            if (!joinWorkers(workers)) {
+                return;
             }
         }
     }
