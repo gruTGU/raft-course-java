@@ -156,7 +156,6 @@ public class Raft {
         if (termChanged) {
             currentTerm = term;
             votedFor = -1;
-            resetElectionTimerLocked();
         }
         if (role == Role.LEADER) {
             // 降级后复制循环将结束，立即释放该任期尚在等待的两个请求。
@@ -344,7 +343,9 @@ public class Raft {
             if (dead || contextLostLocked(Role.LEADER, attempt.term)) {
                 return;
             }
-            if (nextIndex[peer] < log.size()) {
+            // 仅在收到有效回包且该 peer 仍有滞后日志（例如冲突回退/分批追赶）时提前唤醒；
+            // 断连/丢包（!gotReply）交由常规 40ms 心跳周期重试，避免热循环和无谓唤醒。
+            if (gotReply && nextIndex[peer] < log.size()) {
                 replicationWakeup = true;
                 notifyAll();
             }
@@ -616,7 +617,12 @@ public class Raft {
                 if (nextIndex[peer] > log.size()) {
                     nextIndex[peer] = log.size();
                 }
-                // Pre-C18: wakeups broadcast to all peers
+                boolean hasNewEntries = nextIndex[peer] < log.size();
+                boolean dueForHeartbeat = heartbeatTick || lastSentNanos[peer] == 0L
+                        || (now - lastSentNanos[peer]) >= REPLICATE_INTERVAL_NANOS;
+                if (!hasNewEntries && !dueForHeartbeat) {
+                    continue;
+                }
                 if (!readyToSendLocked(peer)) {
                     continue;
                 }
