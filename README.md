@@ -118,21 +118,22 @@
 
 - 不可变配置序列 `configs`，`query` 返回深拷贝；`Join/Leave/Move/Query` 全部走 Raft。
 - `Join` 的均衡算法所有排序/选择都是确定性的（gid 升序、shard 升序；gid 0 有分片优先搬空），
-  最终任意两个非 0 组的 shard 数差 ≤ 1；`Leave` 把无主 shard 逐个给当前最少组；`Move` 保护越界。
+  拒绝 `gid <= 0` 或空服务器列表，最终任意两个非 0 组的 shard 数差 ≤ 1；`Leave` 把无主 shard 逐个给当前最少组；`Move` 同时校验分片边界与目标 `gid > 0 && groups.containsKey(gid)`，拒绝把分片指派到不存在的副本组。
 - 客户端请求入口/apply 两处去重（Query 不去重）；每次 RPC 带唯一 `requestId`，
   apply 只向匹配的 waiter 投递，避免换主后同 index 串号。
 - 按文档不做快照，重启后靠 Raft 重放日志重建配置状态机。
 
 ### S7 — shardkv（`ShardKV.java`、`Clerk.java`、`MemoryKVStateMachine.java`、`ShardKvCommon.java`）
 
-- 四种 `RaftCommandType`（`CLIENT_OPERATION / CONFIG_CHANGE / SHARD_MIGRATION / SHARD_GC`）
+- 四种业务命令加一种新主空操作共五种 `RaftCommandType`（`CLIENT_OPERATION / CONFIG_CHANGE / SHARD_MIGRATION / SHARD_GC / NO_OP`）
   共用同一条 Raft 日志，客户端读写和运维操作有全局线性顺序。
 - 分片状态机：`NORMAL / MOVE_IN / MOVE_OUT / GC`；`matchGroup` 允许 `NORMAL` 与 `GC` 服务；
   GC 只可能对已迁移完成的 `GC` 状态发起。
 - 后台任务：
+  - 新主本任期日志保障（`ensureCurrentTermEntry`）：后台主循环发现 `rf.hasCurrentTermEntry()` 为假时按任期至多提交一条 `NO_OP`，防止整组重启后快照停在 `MOVE_OUT` 而 `tailLog` 中旧任期 `SHARD_GC` 因 Figure 8 规则无法提交导致永久僵死；
   - 拉配置（100ms）：只有所有 shard 回到 `NORMAL` 才拉 `currentConfig.num+1`，`applyNewConfig` 校验连续；
-  - 拉分片（50ms）：对 `MOVE_IN` 按 `prevConfig` 找源组，拷贝 data + duplicateTable，成功后置 `GC`；
-  - GC（50ms）：对 `GC` 找旧组调 `DeleteShardsData`（内部也走 Raft），确认后本地 GC→`NORMAL`。
+  - 拉分片（50ms）：对 `MOVE_IN` 按 `prevConfig` 找源组，使用 `groupLeaderIds` 轮转探测全组（不在 `ErrNotReady` 时提前 `break`，绕过被分区隔离的旧主），拷贝 data + duplicateTable，成功后置 `GC`；
+  - GC（50ms）：对 `GC` 找旧组轮转探测全组调 `DeleteShardsData`（内部也走 Raft），确认后本地 GC→`NORMAL`。
 - 组间 RPC 返回深拷贝，绝不把内部 map 引用交给调用方；迁移只接收 `MOVE_IN` 的分片，并合并去重表
   （同 clientId 取 seqId 更大的项）。
 - 快照包含 `shards + duplicateTable + currentConfig + prevConfig + lastApplied`；恢复时预建 10 个
@@ -177,8 +178,7 @@
 
 - `RaftLog.appendFrom` 仍按骨架/文档的「截断 prev 之后再追加」原语义保留；Raft handler 用的是
   更安全的 `mergeFrom`。如果直接对 `RaftLog` 调用 `appendFrom(prev, List.of())`，仍会截断尾部。
-- 本实现不额外追加 leader 的 no-op 条目（与 S2 文档一致）；新 leader 需要本任期的一条日志来
-  提交旧条目，而本课程所有读也都走日志，因此读请求本身会提供该条目。
+- Raft 内核本身不额外追加 leader 的 no-op 条目（保留 `RaftTests.testBasicAgreePartB` 首条日志下标为 1 的约定）；而在 `ShardKV` 应用层提供 `NO_OP` 命令，由后台主循环在 `!rf.hasCurrentTermEntry()` 时按任期至多追加一次，彻底消除整组重启后 `MOVE_OUT` 快照 + 旧任期 `SHARD_GC` 尾日志无法重放的活锁。
 - shardctrler 按文档不做快照（配置序列很小），靠 Raft 重放恢复。
 - 配置把 shard 移交给 gid 0（全部组退出、分片无主）时，本组会将对应分片重置为空的 `NORMAL`
   状态机，避免全部 leave 后重新 join 时旧数据复活。

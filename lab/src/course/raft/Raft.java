@@ -230,6 +230,13 @@ public class Raft {
         return persister.raftStateSize();
     }
 
+    /** 当前是否为 leader 且日志末尾已包含本任期条目（供上层按需追加 NO_OP 推进旧任期日志提交）。 */
+    public boolean hasCurrentTermEntry() {
+        synchronized (this) {
+            return !dead && role == Role.LEADER && log.last()[1] == currentTerm;
+        }
+    }
+
     /** 只有 leader 能接受命令；返回追加后的 index/term。 */
     public StartResult start(Object command) {
         synchronized (this) {
