@@ -3,6 +3,7 @@ package course.raft;
 import course.labgob.LabGob;
 import course.labrpc.ClientEnd;
 import course.labstore.Persister;
+import course.util.Log;
 import course.util.Tasks;
 
 import java.util.ArrayList;
@@ -36,8 +37,8 @@ public class Raft {
     static final long REPLICATE_INTERVAL_MS = 40;
     private static final long REPLICATE_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(REPLICATE_INTERVAL_MS);
     // 重发间隔要短于选举超时，等待确认则要覆盖模拟网络最长约 2.2 秒的回包延迟。
-    private static final long RETRY_NANOS = TimeUnit.MILLISECONDS.toNanos(150);
-    private static final long REPLY_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(150);
+    private static final long RETRY_NANOS = TimeUnit.MILLISECONDS.toNanos(3 * REPLICATE_INTERVAL_MS);
+    private static final long REPLY_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(2500);
 
     static final int INVALID_TERM = 0;
     static final int INVALID_INDEX = 0;
@@ -156,7 +157,7 @@ public class Raft {
         if (termChanged) {
             currentTerm = term;
             votedFor = -1;
-            resetElectionTimerLocked();
+            Log.log(me, currentTerm, Log.TERM, "adopted higher term");
         }
         if (role == Role.LEADER) {
             // 降级后复制循环将结束，立即释放该任期尚在等待的两个请求。
@@ -193,6 +194,7 @@ public class Raft {
         currentTerm++;
         role = Role.CANDIDATE;
         votedFor = me;
+        Log.log(me, currentTerm, Log.TERM, "Candidate started election, voted for self");
         resetElectionTimerLocked();
         persistLocked();
     }
@@ -204,6 +206,7 @@ public class Raft {
         }
         role = Role.LEADER;
         cancelVoteFuturesLocked();
+        Log.log(me, currentTerm, Log.LEAD, "Become Leader (lastLog=%d)", log.size() - 1);
         Arrays.fill(nextIndex, log.size());
         Arrays.fill(matchIndex, 0);
         Arrays.fill(lastSentNanos, 0L);
@@ -227,6 +230,13 @@ public class Raft {
         return persister.raftStateSize();
     }
 
+    /** 当前是否为 leader 且日志末尾已包含本任期条目（供上层按需追加 NO_OP 推进旧任期日志提交）。 */
+    public boolean hasCurrentTermEntry() {
+        synchronized (this) {
+            return !dead && role == Role.LEADER && log.last()[1] == currentTerm;
+        }
+    }
+
     /** 只有 leader 能接受命令；返回追加后的 index/term。 */
     public StartResult start(Object command) {
         synchronized (this) {
@@ -239,6 +249,7 @@ public class Raft {
             matchIndex[me] = index;
             persistLocked();
             // 立刻唤醒复制 ticker，而不是死等 40ms 的下一拍（kvraft 的延迟敏感用例需要）。
+            Log.log(me, currentTerm, Log.LEAD, "accepted command at index %d", index);
             replicationWakeup = true;
             notifyAll();
             return new StartResult(index, currentTerm, true);
@@ -344,7 +355,9 @@ public class Raft {
             if (dead || contextLostLocked(Role.LEADER, attempt.term)) {
                 return;
             }
-            if (nextIndex[peer] < log.size()) {
+            // 仅在收到有效回包且该 peer 仍有滞后日志（例如冲突回退/分批追赶）时提前唤醒；
+            // 断连/丢包（!gotReply）交由常规 40ms 心跳周期重试，避免热循环和无谓唤醒。
+            if (gotReply && nextIndex[peer] < log.size()) {
                 replicationWakeup = true;
                 notifyAll();
             }
@@ -395,13 +408,17 @@ public class Raft {
             reply.term = currentTerm;
             // 同一任期内只投一票；对同一候选人的重试保持幂等（丢回包时对端可能重发）。
             if (votedFor != -1 && votedFor != args.candidateId) {
+                Log.log(me, currentTerm, Log.VOTE, "Vote denied to S%d (already voted for S%d)",
+                        args.candidateId, votedFor);
                 return;
             }
             if (!isMoreUpToDateLocked(args.lastLogIndex, args.lastLogTerm)) {
+                Log.log(me, currentTerm, Log.VOTE, "Vote denied to S%d (log outdated)", args.candidateId);
                 return;
             }
             reply.voteGranted = true;
             votedFor = args.candidateId;
+            Log.log(me, currentTerm, Log.VOTE, "Vote granted to S%d", args.candidateId);
             persistLocked();
             resetElectionTimerLocked();
         }
@@ -537,6 +554,8 @@ public class Raft {
             if (args.prevLogIndex >= log.size()) {
                 reply.conflictTerm = INVALID_TERM;
                 reply.conflictIndex = log.size();
+                Log.log(me, currentTerm, Log.LOG2, "<- S%d reject prev=%d >= size=%d",
+                        args.leaderId, args.prevLogIndex, log.size());
                 return;
             }
 
@@ -551,6 +570,8 @@ public class Raft {
                 if (lastNew < log.snapLastIdx) {
                     reply.conflictTerm = log.snapLastTerm;
                     reply.conflictIndex = log.snapLastIdx;
+                    Log.log(me, currentTerm, Log.LOG2, "<- S%d reject stale prev=%d < snap=%d",
+                            args.leaderId, args.prevLogIndex, log.snapLastIdx);
                     return;
                 }
                 int overlap = log.snapLastIdx - args.prevLogIndex;
@@ -568,6 +589,8 @@ public class Raft {
                     reply.conflictTerm = localPrevTerm;
                     int first = log.firstFor(localPrevTerm);
                     reply.conflictIndex = first != INVALID_INDEX ? first : 1;
+                    Log.log(me, currentTerm, Log.LOG2, "<- S%d conflict at %d (T%d != T%d)",
+                            args.leaderId, args.prevLogIndex, localPrevTerm, args.prevLogTerm);
                     return;
                 }
             }
@@ -579,6 +602,8 @@ public class Raft {
             boolean changed = log.mergeFrom(mergePrevIdx, mergeEntries);
             if (changed) {
                 persistLocked();
+                Log.log(me, currentTerm, Log.LOG2, "<- S%d merged (%d, %d]",
+                        args.leaderId, mergePrevIdx, mergePrevIdx + mergeEntries.size());
             }
             reply.success = true;
 
@@ -586,6 +611,7 @@ public class Raft {
             int newCommit = Math.min(args.leaderCommit, lastNew);
             if (newCommit > commitIndex) {
                 commitIndex = newCommit;
+                Log.log(me, currentTerm, Log.CMIT, "follower commitIndex -> %d", commitIndex);
                 notifyAll();
             }
         }
@@ -616,7 +642,12 @@ public class Raft {
                 if (nextIndex[peer] > log.size()) {
                     nextIndex[peer] = log.size();
                 }
-                // Pre-C18: wakeups broadcast to all peers
+                boolean hasNewEntries = nextIndex[peer] < log.size();
+                boolean dueForHeartbeat = heartbeatTick || lastSentNanos[peer] == 0L
+                        || (now - lastSentNanos[peer]) >= REPLICATE_INTERVAL_NANOS;
+                if (!hasNewEntries && !dueForHeartbeat) {
+                    continue;
+                }
                 if (!readyToSendLocked(peer)) {
                     continue;
                 }
@@ -631,6 +662,8 @@ public class Raft {
                     ia.lastIncludedIndex = log.snapLastIdx;
                     ia.lastIncludedTerm = log.snapLastTerm;
                     ia.snapshot = log.snapshot;
+                    Log.log(me, term, Log.SNAP, "-> S%d InstallSnapshot lastIdx=%d T%d",
+                            peer, ia.lastIncludedIndex, ia.lastIncludedTerm);
                     startPeerRequestLocked(peer, term, () -> installSnapshotToPeer(peer, term, ia));
                     continue;
                 }
@@ -644,6 +677,8 @@ public class Raft {
                 args.entries = log.tail(prevIdx + 1);
                 args.leaderCommit = commitIndex;
                 if (!args.entries.isEmpty()) {
+                    Log.log(me, term, Log.LOG1, "-> S%d AE prev=%d (%d entries) cmt=%d",
+                            peer, prevIdx, args.entries.size(), commitIndex);
                 }
                 startPeerRequestLocked(peer, term, () -> appendEntriesToPeer(peer, term, args));
             }
@@ -821,6 +856,7 @@ public class Raft {
         if (majority > commitIndex && majority < log.size()
                 && log.at(majority).term == currentTerm) {
             commitIndex = majority;
+            Log.log(me, currentTerm, Log.CMIT, "leader commitIndex -> %d", commitIndex);
             notifyAll();
         }
     }
@@ -836,6 +872,7 @@ public class Raft {
         log.dumpTo(st);
         // raftstate 与 snapshot 必须一起原子保存（Persister.save 在同一把锁里克隆）。
         persister.save(LabGob.encode(st), log.snapshot);
+        Log.log(me, currentTerm, Log.PERS, "saved state votedFor=%d %s", votedFor, log);
     }
 
     final void readPersist(byte[] data) {
@@ -874,6 +911,7 @@ public class Raft {
                 // 防止应用层回调比 apply 线程更新 lastApplied 更早时产生不一致。
                 lastApplied = index;
             }
+            Log.log(me, currentTerm, Log.SNAP, "trimmed log to snapshot index=%d", index);
             persistLocked();
             notifyAll();
         }
@@ -926,6 +964,8 @@ public class Raft {
             }
             resetElectionTimerLocked();
             log.installSnapshot(args.lastIncludedIndex, args.lastIncludedTerm, args.snapshot);
+            Log.log(me, currentTerm, Log.SNAP, "<- S%d installed snapshot index=%d T%d",
+                    args.leaderId, args.lastIncludedIndex, args.lastIncludedTerm);
             persistLocked();
 
             if (args.lastIncludedIndex > lastApplied) {
@@ -1033,10 +1073,12 @@ public class Raft {
                         if (commitIndex < lastApplied) {
                             commitIndex = lastApplied;
                         }
+                        Log.log(me, currentTerm, Log.APLY, "applied snapshot index=%d", lastApplied);
                     } else if (batchEnd > lastApplied) {
                         // 发送期间 snapshot() 可能把 lastApplied 提前对齐到快照点（≤ batchEnd），
                         // 所以用 max 而不是简单的 +=，既推进到 batchEnd，又不会被回退。
                         lastApplied = batchEnd;
+                        Log.log(me, currentTerm, Log.APLY, "applied up to index=%d", lastApplied);
                     }
                 }
                 applyInProgress = false;

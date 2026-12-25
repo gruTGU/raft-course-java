@@ -31,11 +31,11 @@ public class CtrlerStateMachine {
         if (servers != null) {
             for (Map.Entry<Integer, List<String>> e : servers.entrySet()) {
                 Integer gid = e.getKey();
-                if (gid == null || gid == 0) {
+                List<String> list = e.getValue();
+                if (gid == null || gid <= 0 || list == null || list.isEmpty()) {
                     continue;
                 }
-                List<String> list = e.getValue();
-                next.groups.put(gid, list == null ? new ArrayList<>() : new ArrayList<>(list));
+                next.groups.put(gid, new ArrayList<>(list));
             }
         }
 
@@ -121,10 +121,10 @@ public class CtrlerStateMachine {
         configs.add(next);
     }
 
-    /** 手工将指定分片指派给目标组，生成新版本配置。 */
+    /** 手工将指定分片指派给目标组，生成新版本配置；拒绝不存在或非法的目标 gid。 */
     public void move(int shard, int gid) {
         Config next = nextConfig();
-        if (shard >= 0 && shard < Config.N_SHARDS) {
+        if (shard >= 0 && shard < Config.N_SHARDS && gid > 0 && next.groups.containsKey(gid)) {
             next.shards[shard] = gid;
         }
         configs.add(next);

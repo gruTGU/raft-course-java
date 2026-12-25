@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -107,7 +108,10 @@ public class ShardKV {
     Config currentConfig = Config.defaultConfig();
     Config prevConfig = Config.defaultConfig();
     final course.shardctrler.Clerk mck;
-
+    /** 缓存跨组 RPC 的目标组 leader 下标，用于轮转探测并绕过被分区隔离的旧主。 */
+    private final ConcurrentHashMap<Integer, Integer> groupLeaderIds = new ConcurrentHashMap<>();
+    /** 已为该任期提交过 NO_OP 的最大 term，避免同任期后台线程重复提交空日志。 */
+    private int lastNoOpTerm = 0;
 
     /**
      * 每次 rf.start 用的全局唯一 requestId。用随机种子 + 全局递增：不只是本服务器内
@@ -428,6 +432,10 @@ public class ShardKV {
             case SHARD_GC -> {
                 return applyShardGCLocked((ShardOperationArgs) cmd.data);
             }
+            case NO_OP -> {
+                r.err = OK;
+                return r;
+            }
             default -> {
                 r.err = ERR_WRONG_CONFIG;
                 return r;
@@ -505,7 +513,11 @@ public class ShardKV {
             } else if (oldOwner == gid && newOwner != gid) {
                 // 本组失去这个 shard：新 owner 非 0 要等它来拉；新 owner 为 0（全部组退出）时
                 // 没人会来拉取，直接重置为空的 NORMAL 状态机，避免后续重新 join 时旧数据复活。
-                sm.status = newOwner != 0 ? ShardStatus.MOVE_OUT : ShardStatus.NORMAL;
+                if (newOwner != 0) {
+                    sm.status = ShardStatus.MOVE_OUT;
+                } else {
+                    shards.put(i, new MemoryKVStateMachine());
+                }
             }
         }
         prevConfig = old;
@@ -612,6 +624,30 @@ public class ShardKV {
     // §C 三个后台协议
     // ==================================================================
 
+    /**
+     * Raft §8 / Figure 8 活锁防护：整组重启后，若快照仍停在 MOVE_OUT 等非 NORMAL 状态而后续
+     * SHARD_GC 已提交在旧任期 tailLog 中，新主在追加本任期日志前无法推进 commitIndex。
+     * 后台主循环发现本任期尚无日志时提交至多一条 NO_OP，安全触发旧任期日志重放与状态收敛。
+     */
+    private void ensureCurrentTermEntry() {
+        State st = rf.getState();
+        if (!st.isLeader || rf.hasCurrentTermEntry()) {
+            return;
+        }
+        synchronized (mu) {
+            if (dead || rf.killed()) {
+                return;
+            }
+            State cur = rf.getState();
+            if (!cur.isLeader || rf.hasCurrentTermEntry() || lastNoOpTerm == cur.term) {
+                return;
+            }
+            StartResult res = rf.start(newCommand(RaftCommandType.NO_OP, null));
+            if (res != null && res.isLeader) {
+                lastNoOpTerm = res.term;
+            }
+        }
+    }
 
     private void fetchConfigTask() {
         while (!rf.killed() && !dead) {
@@ -624,6 +660,7 @@ public class ShardKV {
             if (!rf.getState().isLeader) {
                 continue;
             }
+            ensureCurrentTermEntry();
 
             int nextNum;
             synchronized (mu) {
@@ -636,7 +673,7 @@ public class ShardKV {
 
             Config next;
             try {
-                next = mck.query(nextNum);
+                next = mck.query(nextNum, () -> dead || rf.killed() || Thread.currentThread().isInterrupted());
             } catch (RuntimeException e) {
                 continue;
             }
@@ -671,6 +708,7 @@ public class ShardKV {
             if (!rf.getState().isLeader) {
                 continue;
             }
+            ensureCurrentTermEntry();
 
             Map<Integer, List<Integer>> todo;
             int configNum;
@@ -682,8 +720,22 @@ public class ShardKV {
                 continue;
             }
 
-            for (Map.Entry<Integer, List<Integer>> e : todo.entrySet()) {
+            if (todo.size() == 1) {
+                Map.Entry<Integer, List<Integer>> e = todo.entrySet().iterator().next();
                 migrateOneGroup(e.getKey(), configNum, e.getValue());
+                continue;
+            }
+            // 多源组并行拉取（有界 join），避免单个宕机/分区源组的长超时阻塞其他健康源组。
+            List<Thread> workers = new ArrayList<>(todo.size());
+            for (Map.Entry<Integer, List<Integer>> e : todo.entrySet()) {
+                final int srcGid = e.getKey();
+                final List<Integer> shardIds = e.getValue();
+                Thread w = Tasks.spawnLoop("shardkv-" + gid + "-" + me + "-migrate-" + srcGid,
+                        () -> migrateOneGroup(srcGid, configNum, shardIds));
+                workers.add(w);
+            }
+            if (!joinWorkers(workers)) {
+                return;
             }
         }
     }
@@ -699,19 +751,25 @@ public class ShardKV {
         configCommand(newCommand(RaftCommandType.SHARD_MIGRATION, data));
     }
 
-    /** 从旧 owner（prevConfig 中的归属组）拉 MOVE_IN 分片；锁外做 RPC。 */
+    /** 从旧 owner（prevConfig 中的归属组）拉 MOVE_IN 分片；锁外轮转全组，避免卡在分区旧主。 */
     private ShardOperationReply fetchShardsFromGroup(int sourceGid, int configNum,
                                                      List<Integer> shardIds) {
         List<String> servers = groupServersFromPrevConfig(sourceGid);
+        int n = servers.size();
+        if (n == 0) {
+            return null;
+        }
         ShardOperationArgs args = new ShardOperationArgs();
         args.configNum = configNum;
         args.shardIds = new ArrayList<>(shardIds);
 
-        for (String server : servers) {
+        int start = Math.floorMod(groupLeaderIds.getOrDefault(sourceGid, 0), n);
+        for (int i = 0; i < n; i++) {
             if (rf.killed() || dead) {
                 return null;
             }
-            ClientEnd end = endFor(server);
+            int idx = (start + i) % n;
+            ClientEnd end = endFor(servers.get(idx));
             if (end == null) {
                 continue;
             }
@@ -726,12 +784,13 @@ public class ShardKV {
                 continue;
             }
             if (OK.equals(reply.err) && reply.configNum == configNum) {
+                groupLeaderIds.put(sourceGid, idx);
                 return reply;
             }
-            if (ERR_NOT_READY.equals(reply.err)) {
-                break;
-            }
+            // 不因 ERR_NOT_READY 提前 break：被组内分区隔离的旧主仍自认 leader 且停在旧配置，
+            // 必须继续探测同组其余副本才能命中已切到新配置的真正 leader。
         }
+        groupLeaderIds.put(sourceGid, (start + 1) % n);
         return null;
     }
 
@@ -746,6 +805,7 @@ public class ShardKV {
             if (!rf.getState().isLeader) {
                 continue;
             }
+            ensureCurrentTermEntry();
 
             Map<Integer, List<Integer>> todo;
             int configNum;
@@ -757,8 +817,22 @@ public class ShardKV {
                 continue;
             }
 
-            for (Map.Entry<Integer, List<Integer>> e : todo.entrySet()) {
+            if (todo.size() == 1) {
+                Map.Entry<Integer, List<Integer>> e = todo.entrySet().iterator().next();
                 gcOneGroup(e.getKey(), configNum, e.getValue());
+                continue;
+            }
+            // 多源组并行清理（有界 join），避免单个慢源组阻塞其他源组的 GC 推进。
+            List<Thread> workers = new ArrayList<>(todo.size());
+            for (Map.Entry<Integer, List<Integer>> e : todo.entrySet()) {
+                final int oldGid = e.getKey();
+                final List<Integer> shardIds = e.getValue();
+                Thread w = Tasks.spawnLoop("shardkv-" + gid + "-" + me + "-gc-" + oldGid,
+                        () -> gcOneGroup(oldGid, configNum, shardIds));
+                workers.add(w);
+            }
+            if (!joinWorkers(workers)) {
+                return;
             }
         }
     }
@@ -805,14 +879,20 @@ public class ShardKV {
         return true;
     }
 
-    /** 让旧 owner 清理已迁走的分片；只有确认它在自己的 Raft 里应用了 GC 才返回 true。 */
+    /** 让旧 owner 清理已迁走的分片；轮转探测全组，避免在分区旧主的超时回包上死循环。 */
     private boolean deleteShardsFromGroup(int oldGid, ShardOperationArgs args) {
         List<String> servers = groupServersFromPrevConfig(oldGid);
-        for (String server : servers) {
+        int n = servers.size();
+        if (n == 0) {
+            return false;
+        }
+        int start = Math.floorMod(groupLeaderIds.getOrDefault(oldGid, 0), n);
+        for (int i = 0; i < n; i++) {
             if (rf.killed() || dead) {
                 return false;
             }
-            ClientEnd end = endFor(server);
+            int idx = (start + i) % n;
+            ClientEnd end = endFor(servers.get(idx));
             if (end == null) {
                 continue;
             }
@@ -827,12 +907,13 @@ public class ShardKV {
                 continue;
             }
             if (OK.equals(reply.err)) {
+                groupLeaderIds.put(oldGid, idx);
                 return true;
             }
-            if (ERR_NOT_READY.equals(reply.err)) {
-                break;
-            }
+            // 不因 ERR_NOT_READY 提前 break：被隔离的旧主在 DeleteShardsData 内提交 SHARD_GC
+            // 超时后会返回 ERR_NOT_READY，必须继续向同组真正 leader 发起清理。
         }
+        groupLeaderIds.put(oldGid, (start + 1) % n);
         return false;
     }
 

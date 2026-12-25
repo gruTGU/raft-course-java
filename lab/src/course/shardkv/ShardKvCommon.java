@@ -150,9 +150,9 @@ public final class ShardKvCommon {
         }
     }
 
-    /** 4 种命令复用同一条 Raft 日志（本 Lab 的核心设计）。 */
+    /** 5 种命令复用同一条 Raft 日志（NO_OP 用于新主按 Raft §8 推进旧任期已提交日志重放）。 */
     public enum RaftCommandType {
-        CLIENT_OPERATION, CONFIG_CHANGE, SHARD_MIGRATION, SHARD_GC
+        CLIENT_OPERATION, CONFIG_CHANGE, SHARD_MIGRATION, SHARD_GC, NO_OP
     }
 
     public static class RaftCommand implements Serializable {
